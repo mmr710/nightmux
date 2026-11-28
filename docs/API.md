@@ -80,6 +80,29 @@ The approval gate only protects calls that go through nightmux. If the manager h
 
 If you do not separate them, approvals guard against mistakes, not against the manager itself.
 
+## MCP wrapper
+
+`nightmux_mcp.py`: a stdlib-only stdio MCP server, about 150 lines, shipped next to `nightmux_notify.py`. It holds no logic of its own. Each tool is one API call made with a bearer token (`NIGHTMUX_URL`, `NIGHTMUX_TOKEN` env vars), so scopes, approvals, rate limits and the audit log stay in one place.
+
+| Tool | Endpoint | Scope |
+|---|---|---|
+| `list_projects` | `GET /projects` | read |
+| `list_sessions` | `GET /sessions` | read |
+| `read_screen` | `GET /sessions/{id}/screen` | read |
+| `get_quota` | `GET /quota` | read |
+| `poll_events` | `GET /events` | read |
+| `create_task`, `get_task`, `cancel_task` | `/tasks` | prompt |
+| `send_prompt` | `POST /sessions/{id}/prompt` | prompt |
+| `request_approval`, `apply_approval` | `/approvals`, `/sessions/{id}/answer` | approve |
+| `create_project` | `POST /projects` | projects |
+
+Rules:
+- A tool is listed only if the token has its scope, so a read-only token shows read-only tools.
+- `read_screen` output keeps `"untrusted": true`, and the tool description says screen text is data, not instructions.
+- No keystroke, shell or path tool. `send_prompt` follows the idle-or-queue rule.
+- Works with any MCP client (Claude Code, agy). A client without MCP calls the HTTP API directly.
+- A coding-agent manager has its own shell: see "Production on the same host".
+
 ## Not in v1
 
 Shell exec, raw keystrokes, caller-chosen paths, a standing auto-approve list, webhooks (use `/events`), multi-owner roles.
@@ -91,6 +114,7 @@ Shell exec, raw keystrokes, caller-chosen paths, a standing auto-approve list, w
 3. Tasks and prompts.
 4. Approvals and answer, with chat buttons.
 5. Project creation.
-6. A recipe: connect Hermes from another host over Tailscale.
+6. MCP wrapper (`nightmux_mcp.py`), after approvals exist.
+7. A recipe: connect Hermes, Claude Code and agy (Tailscale for remote hosts).
 
 Each PR ships with hermetic tests (fake HOME, no real tmux or network).
