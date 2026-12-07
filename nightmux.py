@@ -17987,8 +17987,196 @@ def inject_telemetry(cfg, html):
 MAX_POST = 64 * 1024 * 1024    # the biggest legitimate body is a phone upload
 
 
+# ---------- HTTP API v1: bearer tokens for a manager agent (docs/API.md) ----------
+# Read-only in this step. Tokens are stored as SHA-256 hashes, never the token itself.
+API_SCOPES = ("read", "prompt", "approve", "projects")
+API_RATE = 60       # requests a minute, per token
+_api_hits = {}
+
+
+def _api_path(name):
+    return os.path.join(STATE_DIR, name)
+
+
+def _api_tokens():
+    try:
+        with open(_api_path("api_tokens.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _api_save(tokens):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = _api_path("api_tokens.json.tmp")
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(tokens, f)
+    os.replace(tmp, _api_path("api_tokens.json"))
+
+
+def token_new(name, scopes):
+    """Make a token and return it. This is the only time it exists in clear."""
+    if not re.fullmatch(r"[a-z0-9-]{1,40}", name or ""):
+        raise ValueError("name must match [a-z0-9-]{1,40}")
+    if not scopes or any(s not in API_SCOPES for s in scopes):
+        raise ValueError("scope must be one or more of: " + ", ".join(API_SCOPES))
+    tokens = _api_tokens()
+    if name in tokens:
+        raise ValueError(f"a token named {name} already exists")
+    tok = "nmt_" + secrets.token_urlsafe(32)
+    tokens[name] = {"hash": hashlib.sha256(tok.encode()).hexdigest(),
+                    "scopes": sorted(set(scopes)), "created": int(time.time())}
+    _api_save(tokens)
+    return tok
+
+
+def token_revoke(name):
+    tokens = _api_tokens()
+    if name not in tokens:
+        return False
+    del tokens[name]
+    _api_save(tokens)
+    return True
+
+
+def api_auth(header):
+    """(name, scopes) for a valid `Bearer nmt_...` header, else None."""
+    m = re.fullmatch(r"Bearer (nmt_[A-Za-z0-9_-]{20,80})", header or "")
+    if not m:
+        return None
+    h, found = hashlib.sha256(m.group(1).encode()).hexdigest(), None
+    for name, rec in _api_tokens().items():
+        if hmac.compare_digest(h, str(rec.get("hash", ""))):
+            found = (name, rec.get("scopes") or [])
+    return found
+
+
+def api_rate(name, now=None):
+    """0 when the call may go ahead, else the seconds to wait."""
+    now = now or time.time()
+    q = [t for t in _api_hits.get(name, []) if now - t < 60]
+    wait = 0 if len(q) < API_RATE else int(60 - (now - q[0])) + 1
+    if not wait:
+        q.append(now)
+    _api_hits[name] = q
+    return wait
+
+
+def api_audit(who, method, path, status):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with os.fdopen(os.open(_api_path("api_audit.log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
+            f.write(json.dumps({"t": int(time.time()), "token": who, "method": method,
+                                "path": path.partition("?")[0], "status": status}) + "\n")
+    except OSError as e:
+        _swallowed("api.audit", e)
+
+
+def _api_err(status, code, msg, headers=None):
+    return status, {"error": {"code": code, "message": msg}}, headers or {}
+
+
+def api_v1(method, raw, auth, cfg, status_rows):
+    """One /api/v1 call as (http status, body, extra headers). `status_rows()` is
+    topics_status(); the caller holds whatever lock that needs."""
+    path, _, qs = raw.partition("?")
+    who = api_auth(auth)
+    if not who:
+        out = _api_err(401, "unauthorized", "missing or bad token")
+        api_audit("-", method, path, 401)
+        return out
+    name, scopes = who
+    wait = api_rate(name)
+    out = (_api_err(429, "rate_limited", f"over {API_RATE} requests a minute", {"Retry-After": str(wait)})
+           if wait else _api_route(method, path[len("/api/v1"):].rstrip("/"), qs, scopes, cfg, status_rows))
+    api_audit(name, method, path, out[0])
+    return out
+
+
+def _api_route(method, path, qs, scopes, cfg, status_rows):
+    if "read" not in scopes:
+        return _api_err(403, "forbidden", "token lacks the read scope")
+    if method != "GET":
+        return _api_err(405, "method_not_allowed", "this endpoint is read-only")
+    if path == "/quota":
+        quota_report()      # kicks the background refresh; the rows are what it has so far
+        return 200, {"accounts": {n: _quota["rows"].get(n) for n, _k, _p in quota_accounts()}}, {}
+    if path == "/events":
+        return _api_err(501, "not_implemented", "events arrive in a later step")
+    if path == "/projects":
+        proj = {}
+        for r in status_rows():
+            key = os.path.basename((r.get("dir") or "").rstrip("/")) or r["session"]
+            proj.setdefault(key, []).append(r["session"])
+        return 200, [{"name": k, "sessions": v} for k, v in sorted(proj.items())], {}
+    if path == "/sessions":
+        return 200, [{"id": r["session"], "project": os.path.basename((r.get("dir") or "").rstrip("/")) or r["session"],
+                      "agent": r.get("agent"), "alive": r["alive"],
+                      "state": r["mode"] if r["mode"] in PANE_STATES else "unknown"}
+                     for r in status_rows()], {}
+    m = re.fullmatch(r"/sessions/([^/]+)/screen", path)
+    if m:
+        sess = urllib.parse.unquote(m.group(1))
+        if sess not in (cfg.get("topics") or {}).values():      # only sessions nightmux owns, never a free tmux target
+            return _api_err(404, "not_found", "no such session")
+        if not has_session(sess):
+            return _api_err(409, "not_running", "session is not running")
+        n = (urllib.parse.parse_qs(qs).get("lines") or ["40"])[0]
+        n = min(max(int(n), 1), 200) if n.isdigit() else 40
+        lines = pane(sess)
+        return 200, {"state": pane_state(lines, quiet=True), "text": redact("\n".join(lines[-n:])),
+                     "untrusted": True}, {}
+    return _api_err(404, "not_found", "no such endpoint")
+
+
+API_TOKEN_USAGE = """usage: nightmux token new --name <name> --scope read[,prompt,approve,projects]
+       nightmux token list
+       nightmux token revoke <name>
+Tokens are for a manager agent calling /api/v1 (docs/API.md). Shown once; only a hash is stored.
+"""
+
+
+def token_cli(args):
+    if args[:1] == ["new"] and "--name" in args and "--scope" in args:
+        i, j = args.index("--name"), args.index("--scope")
+        try:
+            tok = token_new(args[i + 1] if i + 1 < len(args) else "",
+                            (args[j + 1] if j + 1 < len(args) else "").split(","))
+        except ValueError as e:
+            sys.exit(f"nightmux token: {e}")
+        print(f"token (shown once, keep it private):\n{tok}")
+    elif args[:1] == ["list"]:
+        for n, rec in sorted(_api_tokens().items()):
+            print(f"{n:<20} {','.join(rec.get('scopes') or [])}  created {time.strftime('%Y-%m-%d', time.localtime(rec.get('created', 0)))}")
+    elif args[:1] == ["revoke"] and len(args) == 2:
+        print("revoked" if token_revoke(args[1]) else "no such token")
+    else:
+        print(API_TOKEN_USAGE, end="")
+
+
 class WebhookHandler(http.server.BaseHTTPRequestHandler):
     peer = False   # this request came from another nightmux, through /peer/
+
+    def _api_v1(self, method):
+        """/api/v1: bearer tokens, not the dashboard cookie; never on the peer listener."""
+        if getattr(self.server, "peer_only", False):
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        def rows():
+            with self.server.lock:
+                return topics_status(self.server.cfg, self.server.state)
+        code, body, hdr = api_v1(method, self.path, self.headers.get("Authorization"), self.server.cfg, rows)
+        data = json.dumps(body).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        for k, v in hdr.items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def peer_gate(self):
         """/peer/<route>: the shared secret or 403, then served by the same code
@@ -18353,6 +18541,8 @@ class WebhookHandler(http.server.BaseHTTPRequestHandler):
         return _NO_ROUTE
 
     def do_GET(self):
+        if self.path.startswith("/api/v1/"):
+            return self._api_v1("GET")
         if not self.peer_gate():
             return
         if not self.auth_gate():
@@ -18392,6 +18582,8 @@ class WebhookHandler(http.server.BaseHTTPRequestHandler):
         }).encode('utf-8'))
 
     def do_POST(self):
+        if self.path.startswith("/api/v1/"):
+            return self._api_v1("POST")
         if self.path.startswith("/hook/") and not getattr(self.server, "peer_only", False):
             return self.error_hook()
         if not self.peer_gate():
@@ -20099,6 +20291,7 @@ USAGE = """usage: nightmux [command | option]
   --demo [port]        the office with a made-up night; no bot, no keys
   --join <code>        add this machine to another nightmux
   --relay              run the QR claim relay
+  token new|list|revoke  API tokens for a manager agent (docs/API.md)
   --mcp [--companion]  MCP server on stdio
   --mcp-desktop        MCP server for the desktop app
   --commands           every command, as markdown
@@ -20115,6 +20308,8 @@ def cli():
         handoff_cli(sys.argv[2:])
     elif sys.argv[1:2] == ["run"]:
         run_cli(sys.argv[2:])
+    elif sys.argv[1:2] == ["token"]:
+        token_cli(sys.argv[2:])
     elif sys.argv[1:2] == ["record-pane"]:
         record_pane_cli(sys.argv[2:])
     elif "-h" in sys.argv or "--help" in sys.argv:
