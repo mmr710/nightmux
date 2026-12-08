@@ -18076,7 +18076,7 @@ def _api_err(status, code, msg, headers=None):
     return status, {"error": {"code": code, "message": msg}}, headers or {}
 
 
-def api_v1(method, raw, auth, cfg, status_rows):
+def api_v1(method, raw, auth, cfg, status_rows, body=None, act=None):
     """One /api/v1 call as (http status, body, extra headers). `status_rows()` is
     topics_status(); the caller holds whatever lock that needs."""
     path, _, qs = raw.partition("?")
@@ -18088,16 +18088,79 @@ def api_v1(method, raw, auth, cfg, status_rows):
     name, scopes = who
     wait = api_rate(name)
     out = (_api_err(429, "rate_limited", f"over {API_RATE} requests a minute", {"Retry-After": str(wait)})
-           if wait else _api_route(method, path[len("/api/v1"):].rstrip("/"), qs, scopes, cfg, status_rows))
+           if wait else _api_route(method, path[len("/api/v1"):].rstrip("/"), qs, scopes, cfg, status_rows, body, act))
     api_audit(name, method, path, out[0])
     return out
 
 
-def _api_route(method, path, qs, scopes, cfg, status_rows):
+_api_tasks = {}     # id -> {session, goal, created, cancelled}; memory only, newest 200
+API_TEXT_MAX = 4000
+
+
+def _api_task_view(tid, t, act):
+    mode, queued = act("peek", t["session"], t["goal"])
+    st = "cancelled" if t["cancelled"] else "queued" if queued else "running" if mode in ("busy", "waiting") else "idle"
+    return {"task_id": tid, "session": t["session"], "state": st, "session_state": mode}
+
+
+def _api_send(cfg, sess, text, act):
+    """Type or queue `text` through send_prompt (via act) and map its reply to an HTTP answer."""
+    if sess not in (cfg.get("topics") or {}).values():      # only sessions nightmux owns
+        return None, _api_err(404, "not_found", "no such session")
+    if not isinstance(text, str) or not text.strip() or len(text) > API_TEXT_MAX:
+        return None, _api_err(400, "bad_request", f"text must be 1-{API_TEXT_MAX} characters")
+    r = act("send", sess, text)
+    if r == "readonly":
+        return None, _api_err(403, "read_only", "this session is read-only")
+    if r and r.startswith("🟠"):
+        return None, _api_err(409, "menu_open", "a menu is open; answer it through approvals, not text")
+    return bool(r), None
+
+
+def _api_write(path, scopes, cfg, body, act):
+    """POST endpoints. Scope `prompt`. No shell command comes from the caller: a task's check
+    is whatever the owner set with !goal in chat; text goes through the chat path (idle-or-queue)."""
+    if "prompt" not in scopes:
+        return _api_err(403, "forbidden", "token lacks the prompt scope")
+    if not isinstance(body, dict):
+        return _api_err(400, "bad_request", "body must be a JSON object")
+    m = re.fullmatch(r"/sessions/([^/]+)/prompt", path)
+    if m:
+        queued, err = _api_send(cfg, urllib.parse.unquote(m.group(1)), body.get("text"), act)
+        return err or (200, {"queued": queued}, {})
+    if path == "/tasks":
+        sess = body.get("session")
+        for tid, t in _api_tasks.items():
+            if t["session"] == sess and _api_task_view(tid, t, act)["state"] in ("queued", "running"):
+                return _api_err(409, "busy", "that session already has a running task")
+        queued, err = _api_send(cfg, sess, body.get("goal"), act)
+        if err:
+            return err
+        tid = secrets.token_hex(6)
+        _api_tasks[tid] = {"session": sess, "goal": body["goal"], "created": time.time(), "cancelled": False}
+        while len(_api_tasks) > 200:
+            del _api_tasks[next(iter(_api_tasks))]
+        return 202, {"task_id": tid, "queued": queued}, {}
+    m = re.fullmatch(r"/tasks/([0-9a-f]+)/cancel", path)
+    t = _api_tasks.get(m.group(1)) if m else None
+    if t:
+        if not act("unqueue", t["session"], t["goal"]):
+            return _api_err(409, "started", "the task already started; stop it in chat")
+        t["cancelled"] = True
+        return 200, _api_task_view(m.group(1), t, act), {}
+    return _api_err(404, "not_found", "no such endpoint")
+
+
+def _api_route(method, path, qs, scopes, cfg, status_rows, body=None, act=None):
+    if method == "POST" and act:
+        return _api_write(path, scopes, cfg, body, act)
     if "read" not in scopes:
         return _api_err(403, "forbidden", "token lacks the read scope")
     if method != "GET":
         return _api_err(405, "method_not_allowed", "this endpoint is read-only")
+    m = re.fullmatch(r"/tasks/([0-9a-f]+)", path)
+    if m and m.group(1) in _api_tasks:
+        return 200, _api_task_view(m.group(1), _api_tasks[m.group(1)], act), {}
     if path == "/quota":
         quota_report()      # kicks the background refresh; the rows are what it has so far
         return 200, {"accounts": {n: _quota["rows"].get(n) for n, _k, _p in quota_accounts()}}, {}
@@ -18167,7 +18230,30 @@ class WebhookHandler(http.server.BaseHTTPRequestHandler):
         def rows():
             with self.server.lock:
                 return topics_status(self.server.cfg, self.server.state)
-        code, body, hdr = api_v1(method, self.path, self.headers.get("Authorization"), self.server.cfg, rows)
+        def act(kind, sess, text):
+            with self.server.lock:
+                cfg, state = self.server.cfg, self.server.state
+                topic = next((t for t, s in cfg["topics"].items() if s == sess), None)
+                q = (state.get(sess) or {}).get("queue") or []
+                if kind == "peek":
+                    return (state.get(sess) or {}).get("mode") or "unknown", text in q
+                if kind == "unqueue":
+                    if text not in q:
+                        return False
+                    q.remove(text)
+                    save_queue(state)
+                    return True
+                if (cfg.get("modes") or {}).get(str(topic)) == "readonly":
+                    return "readonly"
+                return send_prompt(cfg, state, topic, sess, text)
+        req = None
+        if method == "POST":
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                req = json.loads(self.rfile.read(n).decode("utf-8")) if 0 < n <= 16384 else None
+            except (ValueError, OSError):
+                req = None
+        code, body, hdr = api_v1(method, self.path, self.headers.get("Authorization"), self.server.cfg, rows, req, act)
         data = json.dumps(body).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")

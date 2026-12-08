@@ -45,10 +45,11 @@ nightmux token revoke hermes
 
 ## Tasks and prompts (scope `prompt`)
 
-- `POST /tasks` with `{project, goal, until?, agents?, max_turns?}`. Runs the same path as `nightmux run`. Returns `{task_id}`. `409` if the project already has a running task.
-- `GET /tasks/{id}` returns `{state, turns, last_check}`.
-- `POST /sessions/{id}/prompt` with `{text}`. Types only into an idle pane; otherwise queues and returns `{"queued": true}`.
-- `POST /tasks/{id}/cancel`.
+- `POST /tasks` with `{session, goal}`. The goal goes through the chat path: typed into an idle pane, queued behind a busy or limited one, refused with `409 menu_open` while a menu is showing and `403` on a read-only session. Returns `202 {task_id, queued}`. `409` if that session already has a queued or running task.
+- The caller never supplies a check command. A shell command from an API caller would be remote code execution, so the check is whatever the owner set with `!goal` in chat. (This replaces the earlier `until`, `agents` and `max_turns` fields.)
+- `GET /tasks/{id}` returns `{task_id, session, state, session_state}`; `state` is `queued`, `running`, `idle` or `cancelled`. Tasks live in memory and are forgotten on restart (newest 200 kept).
+- `POST /sessions/{id}/prompt` with `{text}` (1-4000 characters). Types only into an idle pane; otherwise queues and returns `{"queued": true}`.
+- `POST /tasks/{id}/cancel` removes a task that is still queued. A task that already started returns `409`; stop it in chat.
 
 ## Approvals (scope `approve`)
 

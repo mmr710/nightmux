@@ -87,3 +87,53 @@ def test_handler_serves_api_without_the_cookie():
         h.do_GET()
         assert sent == [200] and json.loads(h.wfile.getvalue())[0]["name"] == "api", (sent, h.wfile.getvalue())
         nightmux._api_hits.clear()
+
+
+def test_tasks_and_prompts():
+    with isolated(nightmux):
+        rw = nightmux.token_new("mgr", ["read", "prompt"])
+        ro = nightmux.token_new("viewer", ["read"])
+        box = {"mode": "idle", "queue": [], "sent": [], "readonly": False}
+
+        def act(kind, sess, text):
+            if kind == "peek":
+                return box["mode"], text in box["queue"]
+            if kind == "unqueue":
+                return bool(text in box["queue"] and not box["queue"].remove(text))
+            if box["readonly"]:
+                return "readonly"
+            if box["mode"] == "waiting":
+                return "🟠 a menu is open"
+            if box["mode"] == "busy":
+                box["queue"].append(text)
+                return "📥 queued (1)"
+            box["sent"].append(text)
+
+        def post(path, tok, body):
+            return nightmux.api_v1("POST", path, f"Bearer {tok}", CFG, lambda: ROWS, body, act)
+        assert post("/api/v1/tasks", ro, {"session": "shop", "goal": "x"})[0] == 403
+        assert post("/api/v1/tasks", rw, "nope")[0] == 400
+        assert post("/api/v1/tasks", rw, {"session": "/etc", "goal": "x"})[0] == 404
+        assert post("/api/v1/tasks", rw, {"session": "shop", "goal": " "})[0] == 400
+        assert post("/api/v1/tasks", rw, {"session": "shop", "goal": "x" * 5000})[0] == 400
+        code, body, _ = post("/api/v1/tasks", rw, {"session": "shop", "goal": "fix tests"})
+        assert code == 202 and body["queued"] is False and box["sent"] == ["fix tests"]
+        tid = body["task_id"]
+        get = lambda p: nightmux.api_v1("GET", p, f"Bearer {ro}", CFG, lambda: ROWS, None, act)
+        assert get(f"/api/v1/tasks/{tid}")[1]["state"] == "idle"
+        box["mode"] = "busy"
+        assert get(f"/api/v1/tasks/{tid}")[1]["state"] == "running"
+        assert post("/api/v1/tasks", rw, {"session": "shop", "goal": "again"})[0] == 409
+        assert post("/api/v1/sessions/shop/prompt", rw, {"text": "more"})[1] == {"queued": True}
+        assert post(f"/api/v1/tasks/{tid}/cancel", rw, {})[0] == 409     # already running, not queued
+        box["mode"] = "waiting"
+        assert post("/api/v1/sessions/shop/prompt", rw, {"text": "hi"})[0] == 409
+        box["mode"], box["readonly"] = "idle", True
+        assert post("/api/v1/sessions/shop/prompt", rw, {"text": "hi"})[0] == 403
+        box["readonly"], box["mode"] = False, "busy"
+        nightmux._api_tasks.clear()
+        tid = post("/api/v1/tasks", rw, {"session": "api", "goal": "later"})[1]["task_id"]
+        assert get(f"/api/v1/tasks/{tid}")[1]["state"] == "queued"
+        assert post(f"/api/v1/tasks/{tid}/cancel", rw, {})[1]["state"] == "cancelled"
+        assert "later" not in box["queue"]
+        assert "fix tests" not in open(os.path.join(nightmux.STATE_DIR, "api_audit.log")).read()
