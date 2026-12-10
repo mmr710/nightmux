@@ -49,6 +49,7 @@ nightmux token revoke hermes
 - The caller never supplies a check command. A shell command from an API caller would be remote code execution, so the check is whatever the owner set with `!goal` in chat. (This replaces the earlier `until`, `agents` and `max_turns` fields.)
 - `GET /tasks/{id}` returns `{task_id, session, state, session_state}`; `state` is `queued`, `running`, `idle` or `cancelled`. Tasks live in memory and are forgotten on restart (newest 200 kept).
 - `POST /sessions/{id}/prompt` with `{text}` (1-4000 characters). Types only into an idle pane; otherwise queues and returns `{"queued": true}`.
+- A `goal` or `text` that starts with `!` or `/` is refused with `400`: agents read those as shell and slash commands. Control characters are removed before anything is typed.
 - `POST /tasks/{id}/cancel` removes a task that is still queued. A task that already started returns `409`; stop it in chat.
 
 ## Approvals (scope `approve`)

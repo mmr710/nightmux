@@ -30,8 +30,13 @@ def test_agentless_session_is_not_typed_into():
             with nightmux.stubbed(send=lambda c, t, x, mode="mono", buttons=None, quiet=False:
                          (said.append(x), 1)[1],
                          save_cfg=lambda c: None):     # !bind below must not touch CFG_PATH
-                nightmux.live_sessions()                        # fills _shell, as a tick does
-                assert nightmux.pane_state(nightmux.visible("nm-selfcheck")) == "unknown"  # nothing says stop
+                end = time.time() + 10          # a new pane takes a moment to report its shell
+                while True:
+                    nightmux.live_sessions()                    # fills _shell, as a tick does
+                    if nightmux.agentless("nm-selfcheck") or time.time() > end:
+                        break
+                    time.sleep(0.1)
+                assert nightmux.pane_state(nightmux.visible("nm-selfcheck")) in ("unknown", "idle")  # nothing says stop
                 assert nightmux.agentless("nm-selfcheck") is True             # ...except this
                 assert nightmux.inject("nm-selfcheck", "rm -rf /") is False    # nothing typed
                 st3 = {"queue": ["held"]}

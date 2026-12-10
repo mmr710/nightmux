@@ -124,11 +124,14 @@ SEND_GAP = 1.1  # groups allow ~20 messages/minute, and edits count toward it
 NO_THROTTLE = ("getUpdates", "answerCallbackQuery")  # long-poll / separate limit
 # One watcher thread serves every topic, and it sends synchronously, so a slow
 # round trip stalls the monitoring of all of them. A send is worth ~15s of that;
-# a 429 asking for longer than MAX_BACKOFF costs one message instead of freezing
-# every other session for a minute.
+# a 429 asking for longer than MAX_BACKOFF costs that one call instead of freezing
+# every other session. A new message is the exception: dropping it loses a reply,
+# and the chat would refuse other sends meanwhile anyway, so it waits SEND_BACKOFF.
+# ponytail: blocking wait; an outbox thread if the stalls start to show.
 SEND_TIMEOUT = 15
 POLL_TIMEOUT = 60   # long-poll: the 25s getUpdates wait plus room to answer
 MAX_BACKOFF = 10
+SEND_BACKOFF = 40
 _send_lock = threading.Lock()
 _last_send = [0.0]
 
@@ -147,6 +150,7 @@ def _post(cfg, method, body, headers=None):
             if wait > 0:
                 time.sleep(wait)
             _last_send[0] = time.time()
+    limit = SEND_BACKOFF if method in ("sendMessage", "sendDocument") else MAX_BACKOFF
     for attempt in (1, 2):
         req = urllib.request.Request(API.format(cfg["token"], method), body,
                                      headers or {})
@@ -162,7 +166,7 @@ def _post(cfg, method, body, headers=None):
                 err = {}
             print(f"api {method}: {e} {err.get('description', '')}", file=sys.stderr)
             retry = (err.get("parameters") or {}).get("retry_after")
-            if retry and attempt == 1 and retry <= MAX_BACKOFF:
+            if retry and attempt == 1 and retry <= limit:
                 time.sleep(retry + 1)
                 continue
             return err
@@ -1051,6 +1055,20 @@ def model_cmd(sess, query):
     return f"🧠 {sess}: {names[want]}"
 
 
+CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def typeable(text):
+    """`text` as plain characters. `send-keys -l` delivers a control byte as a key:
+    \r is Enter, \x1b starts an escape sequence."""
+    return CONTROLS.sub("", text.replace("\r\n", "\n").replace("\r", "\n")).replace("\t", "    ")
+
+
+def agent_command(text):
+    """True when an agent would read `text` as its own shell (!) or slash (/) command."""
+    return typeable(text).lstrip().startswith(("!", "/"))
+
+
 def inject(sess, text):
     """Type text into the Claude Code prompt and submit. False if nothing was.
 
@@ -1067,12 +1085,15 @@ def inject(sess, text):
               "into it", file=sys.stderr, flush=True)
         return False
     close_picker(sess)
+    text = typeable(text)
     args, at = [], tgt(sess)
     for i, line in enumerate(text.split("\n")):
         if i:  # newline inside the prompt box, not a submit
             args += [";", "send-keys", "-t", at, "M-Enter"]
         if line:
-            args += [";", "send-keys", "-t", at, "-l", "--", line]
+            # tmux reads a trailing ; as its own command separator
+            args += [";", "send-keys", "-t", at, "-l", "--",
+                     line[:-1] + "\\;" if line.endswith(";") else line]
     if not args:
         return False
     tmux(*args[1:])
@@ -11114,7 +11135,7 @@ def nm_call(name, a, base=None, companion=False):
             or d.get("error") or "nothing new"
     elif name == "send_prompt":
         txt = str(a.get("text") or "").strip()
-        if not txt or txt.startswith("!"):
+        if not txt or agent_command(txt):
             raise ValueError("send a prompt for the agent; nightmux commands are not exposed here")
         row = next((r for r in get("/api/topics") if str(r.get("topic")) == str(a.get("topic"))), None)
         if companion and row is None:
@@ -11144,7 +11165,7 @@ def nm_call(name, a, base=None, companion=False):
         text = get(f"/api/progress?since={int(since)}").get("text") or "nothing"
     elif name == "suggest":
         txt = str(a.get("text") or "").strip()
-        if not txt or txt.startswith("!"):
+        if not txt or agent_command(txt):
             raise ValueError("suggest a prompt for the agent, not a nightmux command")
         txt = companion_prompt({}, "", txt, a.get("role"), companion=False)
         req = urllib.request.Request(f"{base}/api/suggest/{t}", data=txt.encode(),
@@ -18139,6 +18160,14 @@ _api_tasks = {}     # id -> {session, goal, created, cancelled}; memory only, ne
 API_TEXT_MAX = 4000
 
 
+def _api_mode(st, now=None):
+    """The session's state for a task. A prompt just typed counts as busy until its
+    turn shows up: the polled mode still says idle for a few seconds."""
+    if not st.get("ran", True) and (now or time.time()) - st.get("last_at", 0) < 15:
+        return "busy"
+    return st.get("mode") or "unknown"
+
+
 def _api_task_view(tid, t, act):
     mode, queued = act("peek", t["session"], t["goal"])
     st = "cancelled" if t["cancelled"] else "queued" if queued else "running" if mode in ("busy", "waiting") else "idle"
@@ -18151,6 +18180,8 @@ def _api_send(cfg, sess, text, act):
         return None, _api_err(404, "not_found", "no such session")
     if not isinstance(text, str) or not text.strip() or len(text) > API_TEXT_MAX:
         return None, _api_err(400, "bad_request", f"text must be 1-{API_TEXT_MAX} characters")
+    if agent_command(text):     # the prompt scope must not reach the agent's shell
+        return None, _api_err(400, "bad_request", "text may not start with ! or /")
     r = act("send", sess, text)
     if r == "readonly":
         return None, _api_err(403, "read_only", "this session is read-only")
@@ -18278,7 +18309,7 @@ class WebhookHandler(http.server.BaseHTTPRequestHandler):
                 topic = next((t for t, s in cfg["topics"].items() if s == sess), None)
                 q = (state.get(sess) or {}).get("queue") or []
                 if kind == "peek":
-                    return (state.get(sess) or {}).get("mode") or "unknown", text in q
+                    return _api_mode(state.get(sess) or {}), text in q
                 if kind == "unqueue":
                     if text not in q:
                         return False
