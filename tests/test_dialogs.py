@@ -298,3 +298,37 @@ def test_close_picker_dismisses_switch_model():
         with nightmux.stubbed(visible=lambda s_: ["Switch Model", "esc Go Back"], tgt=lambda s_: s_, tmux=esc_ft_):
             nightmux.close_picker("t-agy")
         assert "Escape" in esc_keys
+
+
+def test_multi_question_menu_can_be_submitted():
+    with isolated(nightmux):
+        multi = ["  ← ☒ Auth  ☐ Libs  ✔ Submit  →", "Which libraries?", "  1. [✔] a",
+                 "❯ 2. [ ] b", "  3. [ ] Type something", "     Submit",
+                 "  4. Chat about this", "Enter to select · ↑/↓ to navigate · Esc to cancel"]
+        data = [b["callback_data"] for r in
+                json.loads(nightmux.menu_buttons(multi))["inline_keyboard"] for b in r]
+        assert {"!submit", "!left", "!right"} <= set(data), data
+        at, keyed = [3], []
+
+        def fake_tmux(*a):
+            if a[0] != "send-keys":
+                return "\n".join(("❯" if i == at[0] else " ") + l[1:] if 2 <= i <= 6 else l
+                                 for i, l in enumerate(multi))
+            keyed.extend(a[3:])
+            at[0] += a[3:].count("Down") - a[3:].count("Up")
+            return ""
+
+        with nightmux.stubbed(tmux=fake_tmux):
+            assert nightmux.submit("s") == ""
+        assert keyed == ["Down", "Down", "Enter"], keyed
+
+        # The hook posted the first screen; the review screen after it must still go out.
+        os.makedirs(nightmux.STATE_DIR, exist_ok=True)
+        open(os.path.join(nightmux.STATE_DIR, ".notify-s"), "w").close()
+        sent, st = [], {}
+        review = ["Ready to submit your answers?", "❯ 1. Submit answers", "  2. Cancel"]
+        with nightmux.stubbed(send=lambda *a, **k: sent.append(a) or 1,
+                              event=lambda *a: None):
+            assert not nightmux.ask({"chat_id": 1}, st, "t", "s", "first", multi, "first")
+            assert nightmux.ask({"chat_id": 1}, st, "t", "s", "review", review, "review")
+        assert len(sent) == 1, sent
