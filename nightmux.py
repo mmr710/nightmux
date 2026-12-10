@@ -1168,6 +1168,12 @@ ARROWED = re.compile(r"↑↓\s*select|enter (?:to )?confirm|esc dismiss", re.I)
 # "Symptom: answer" rows, no number or arrow marker, so nothing else saw it open
 # and the pane read idle with the form waiting on Enter.
 FORM = re.compile(r"⇆\s*tab\b.*\benter\s+(?:submit|next|select)", re.I)
+# Claude Code's multi-select: a digit ticks a box, and an unnumbered row under
+# the boxes hands the answers in, so no option button reaches it. Several
+# questions are tabs along the top, walked with ← →.
+SUBMIT_ROW = re.compile(r"^\s*[│┃]?\s*(?:[❯>]\s*)?(?:Submit|Next)\s*$")
+CHECKBOX = re.compile(r"\d[.)]\s+\[[ xX✓✔]\]")
+TABS = re.compile(r"←.*[☐☒].*Submit.*→")
 # Whatever the TUI paints on the row the arrows are currently on.
 PICKED = re.compile(r"[❯▸➤]|[✓✔]\s*$")
 SGR = re.compile(r"\x1b\[[0-9;]*m")
@@ -1306,6 +1312,13 @@ def notified(sess):
             os.path.join(STATE_DIR, f".notify-{sess}")) < NOTIFY_FRESH
     except OSError:
         return False
+
+
+def unnotify(sess):
+    try:
+        os.remove(os.path.join(STATE_DIR, f".notify-{sess}"))
+    except OSError:  # why: notify marker already gone
+        pass
 
 
 _snap_cache = {}
@@ -1648,14 +1661,18 @@ def menu_buttons(lines, sess=None, bind=False):
     # Yes, and remember this exact request for this session (!rules)
     if bind and menu_digit(lines, YES_NO["!y"]):
         rows.append([("♾ always", tap("always", True))])
-    if FORM.search("\n".join(plain(l) for l in lines[-25:])):
+    tail = [plain(l) for l in lines[-25:]]
+    if any(map(SUBMIT_ROW.match, tail)) and any(map(CHECKBOX.search, tail)):
+        rows.append([("✔ submit", tap("submit", True))])
+    if FORM.search("\n".join(tail)):
         rows.append([("esc", tap("esc")), ("⇆", tap("tab")), ("↑", tap("up")),
                      ("↓", tap("down")), ("⏎", tap("enter", True))])
         return kb(rows)
     rows.append([("esc", tap("esc")), ("←", tap("left")),
                  ("→", tap("right")), ("⏎", tap("enter", True))] if bar else
-                [("esc", tap("esc")), ("↑", tap("up")),
-                 ("↓", tap("down")), ("⏎", tap("enter", True))])
+                [("esc", tap("esc")),
+                 *([("←", tap("left")), ("→", tap("right"))] if any(map(TABS.search, tail)) else []),
+                 ("↑", tap("up")), ("↓", tap("down")), ("⏎", tap("enter", True))])
     return kb(rows)
 
 
@@ -3568,10 +3585,7 @@ def flush_new(cfg, state, topic, sess, pane_id=None):
     else:
         for k in ("wait_since", "nudged", "nudge_msg"):
             st.pop(k, None)
-        try:
-            os.remove(os.path.join(STATE_DIR, f".notify-{sess}"))
-        except OSError:  # why: notify marker already gone
-            pass
+        unnotify(sess)
     if fresh and st["mode"] == "waiting":
         # A restart must not swallow a prompt that is already on screen.
         ask(cfg, st, topic, sess,
@@ -3684,7 +3698,13 @@ def ask(cfg, st, topic, sess, body, lines, key=None, force=False):
     left unanswered can have its buttons pulled.
     """
     key = key or body
-    if not body or (not force and (key == st.get("asked") or notified(sess))):
+    if not body or (not force and key == st.get("asked")):
+        return False
+    if not force and notified(sess):
+        # The hook posted this screen. It covers this one only: the next tab, or
+        # the Submit review after it, is still ours to send.
+        unnotify(sess)
+        st["asked"], st["asked_at"] = key, time.time()
         return False
     st["asked"], st["asked_at"] = key, time.time()
     buttons = menu_buttons(lines, sess, bind=True)
@@ -4071,7 +4091,7 @@ def watcher(cfg, state, lock):
 # ---------- commands ----------
 
 KEYS = {"!esc": "Escape", "!int": "C-c", "!enter": "Enter", "!up": "Up",
-        "!down": "Down", "!left": "Left", "!right": "Right", "!tab": "Tab", "!mode": "S-Tab", "!y": "y", "!n": "n", "!always": "y"}
+        "!down": "Down", "!left": "Left", "!right": "Right", "!tab": "Tab", "!mode": "S-Tab", "!y": "y", "!n": "n", "!always": "y", "!submit": "Enter"}
 KEYS.update({f"!{d}": str(d) for d in range(1, 10)})
 
 # The dialogs disagree about Enter. Claude Code's permission prompt acts on the
@@ -4218,6 +4238,23 @@ def pick(sess, want):
     opts, at = read(coloured(sess))
     if at is None or opts[at] != want:
         return f"could not move '{sess}' onto option {want} — use ↑ ↓ ⏎"
+    tmux("send-keys", "-t", tgt(sess), "Enter")
+    return ""
+
+
+def submit(sess):
+    """Walk the highlight to the Submit row and press Enter there."""
+    def gap():
+        rows = [l for l in map(plain, visible(sess)[-25:]) if MENU.match(l) or SUBMIT_ROW.match(l)]
+        at = [i for i, l in enumerate(rows) if re.match(r"\s*[│┃]?\s*❯", l)]
+        to = [i for i, l in enumerate(rows) if SUBMIT_ROW.match(l)]
+        return to[-1] - at[-1] if at and to else None
+    step = gap()
+    if step:
+        tmux("send-keys", "-t", tgt(sess), *["Down" if step > 0 else "Up"] * abs(step))
+        time.sleep(0.4)
+    if gap() != 0:      # re-read: Enter on any other row ticks a box instead
+        return f"could not reach Submit on '{sess}' — use ↑ ↓ ⏎"
     tmux("send-keys", "-t", tgt(sess), "Enter")
     return ""
 
@@ -6885,13 +6922,14 @@ def _press_key(ctx, arg, cmd):
         resolve_ask(cfg, st)
     if stale:
         return None
+    unnotify(sess)      # what the hook announced is being answered now
     # An answer key only means anything to a pane that is asking something.
     # Sent to a working one it is just a keystroke: Claude Code queues it as
     # a message, so tapping 3 five times at a busy agent leaves "33333"
     # waiting to go in as a prompt, and the topic was told nothing at all.
     # Keys meant for a working pane — esc, C-c, the arrows, tab — are not
     # answers and are deliberately not covered by this.
-    if (key.isdigit() or cmd in YES_NO) and pane_state(visible(sess)) != "waiting":
+    if (key.isdigit() or cmd in YES_NO or cmd == "!submit") and pane_state(visible(sess)) != "waiting":
         return (f"nothing is asking in {sess} right now\n"
                 "a digit sent to a working agent is typed in as text, not "
                 "taken as an answer\n!pane to look · !raw <text> to type anyway")
@@ -6899,7 +6937,11 @@ def _press_key(ctx, arg, cmd):
         miss = pick(sess, key)      # None: the digit is the answer after all
         if miss is not None:
             return miss or None
-    press(sess, key, confirm=cmd in YES_NO or cmd[1:].isdigit())
+    if cmd == "!submit":
+        return submit(sess) or None
+    # A digit only ticks a checkbox: a confirming Enter would untick it.
+    press(sess, key, confirm=(cmd in YES_NO or cmd[1:].isdigit())
+          and not any(CHECKBOX.search(plain(l)) for l in visible(sess)[-25:]))
     return None
 
 
