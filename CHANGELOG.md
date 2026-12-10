@@ -6,6 +6,12 @@ names and the shape of `~/.nightmux.json` — those are what a major bump protec
 
 ## [Unreleased]
 
+### Fixed
+- Security: text from the HTTP API or the MCP server could reach an agent's shell mode (a leading `!`, or one hidden behind a carriage return). Both now refuse `!` and `/` prompts, and control characters are removed from everything typed into a pane.
+- A Telegram rate limit of up to 40 seconds no longer drops a new message.
+- An API task no longer reads `idle` in the seconds before its turn appears.
+- A prompt line ending in `;` keeps the semicolon.
+
 ## [1.6.0] — 2026-11-11
 
 ### Added

@@ -137,3 +137,24 @@ def test_tasks_and_prompts():
         assert post(f"/api/v1/tasks/{tid}/cancel", rw, {})[1]["state"] == "cancelled"
         assert "later" not in box["queue"]
         assert "fix tests" not in open(os.path.join(nightmux.STATE_DIR, "api_audit.log")).read()
+
+
+def test_text_cannot_reach_the_agents_shell():
+    for bad in ("!id", "  !id", "\r!id", "\x01!id", "\x1b/permissions", "/clear"):
+        assert nightmux.agent_command(bad), repr(bad)
+        assert nightmux._api_send({"topics": {"1": "s"}}, "s", bad, None)[1][0] == 400
+    assert not nightmux.agent_command("fix /etc handling!")
+    assert nightmux.typeable("hello\r!id\x1b[Z\x03\tx") == "hello\n!id[Z    x"
+    calls = []
+    with nightmux.stubbed(tmux=lambda *a: calls.append(a) or "", agentless=lambda s: False,
+                          close_picker=lambda s: None, settle=lambda s, t: True):
+        assert nightmux.inject("s", "hi\r!id;")
+    sent = [a for c in calls for a in c]
+    assert "!id\\;" in sent and not any("\r" in a for a in sent)
+
+
+def test_a_typed_task_is_busy_until_its_turn_shows():
+    st = {"mode": "idle", "ran": False, "last_at": 100.0}
+    assert nightmux._api_mode(st, 105.0) == "busy"
+    assert nightmux._api_mode(st, 200.0) == "idle"
+    assert nightmux._api_mode(dict(st, ran=True), 105.0) == "idle"
