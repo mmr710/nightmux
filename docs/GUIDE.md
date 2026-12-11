@@ -692,6 +692,8 @@ the daemon must be up with the dashboard on.
 | `read_terminal` | the last N lines of a topic's terminal |
 | `read_chat` | the relayed conversation; `after` for only what's new |
 | `send_prompt` | a prompt for the topic's agent, queued like one from your phone |
+| `progress` | what moved in every project since your last call |
+| `suggest` | an idea posted in a topic, sent to the agent only if you tap it |
 
 nightmux's own `!` commands are not exposed: an MCP client can prompt agents, not kill them.
 
@@ -699,6 +701,40 @@ nightmux's own `!` commands are not exposed: an MCP client can prompt agents, no
 { "mcpServers": { "nightmux": { "command": "nightmux", "args": ["--mcp"] } } }
 ```
 (or `"command": "python3", "args": ["/path/to/nightmux.py", "--mcp"]` for a git checkout)
+
+### From a cloud assistant (`--mcp-http`)
+
+A cloud client such as Claude Duet cannot start a program on your server. `nightmux --mcp-http`
+serves MCP over HTTP on `127.0.0.1:9110`, and Tailscale Funnel publishes it:
+
+```bash
+nightmux --mcp-http                                              # keep it running
+tailscale funnel --bg --https=10000 http://127.0.0.1:9110       # publish
+tailscale funnel --https=10000 off                              # close
+```
+
+Add `https://<machine>.<tailnet>.ts.net:10000/mcp` as a custom connector. The login page asks
+for the passphrase stored in `~/.nightmux-state/mcp_http.json`.
+
+Funnel makes the port reachable from the internet, so the server checks who is calling:
+
+| caller | login page | everything else |
+|---|---|---|
+| a device on your tailnet | yes | yes |
+| Claude's cloud ([published IP ranges](https://platform.claude.com/docs/en/api/ip-addresses)) | no | yes, after login |
+| anyone else | no | no |
+
+Log in from a device with Tailscale on. Refused addresses appear as `DENY` in the audit log.
+Those IP ranges are shared by all of Anthropic's customers: the login is still what protects you.
+
+- Read only: `list_topics`, `progress`, `read_chat`. No prompts, no terminal.
+- **Your agent conversations leave the server.** Anything an agent said, secrets included,
+  can be read by the connected assistant.
+- A login lasts 30 days. Five wrong passphrases lock logins for 15 minutes.
+- It needs Tailscale in front: the caller's address comes from the header Tailscale sets.
+- Delete `mcp_http.json` and restart to change the passphrase and log everyone out.
+- Calls are logged in `~/.nightmux-state/api_audit.log`.
+- Never point Funnel at the dashboard port: that publishes the whole control panel.
 
 ## Lights and Home Assistant
 

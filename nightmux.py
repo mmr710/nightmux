@@ -18,6 +18,7 @@ Config: ~/.nightmux.json
   "poll": 2
 }
 """
+import base64
 import calendar
 import collections
 import concurrent.futures
@@ -11017,6 +11018,30 @@ def mcp_desktop(inp=None, out=None):
     mcp_loop("nightmux-desktop", DESK_TOOLS, desk_call, inp, out)
 
 
+def mcp_reply(msg, name, tools, call):
+    """The JSON-RPC answer to one MCP message, or None for a notification."""
+    if "id" not in msg:
+        return None
+    m, params, res = msg.get("method"), msg.get("params") or {}, None
+    if m == "initialize":
+        res = {"protocolVersion": params.get("protocolVersion") or "2024-11-05",
+               "capabilities": {"tools": {}},
+               "serverInfo": {"name": name, "version": VERSION}}
+    elif m == "tools/list":
+        res = {"tools": tools}
+    elif m == "tools/call":
+        try:
+            res = {"content": call(params.get("name"), params.get("arguments") or {})}
+        except Exception as e:
+            res = {"content": [{"type": "text", "text": f"error: {e}"}], "isError": True}
+    elif m == "ping":
+        res = {}
+    if res is None:
+        return {"jsonrpc": "2.0", "id": msg["id"],
+                "error": {"code": -32601, "message": f"no method {m}"}}
+    return {"jsonrpc": "2.0", "id": msg["id"], "result": res}
+
+
 def mcp_loop(name, tools, call, inp=None, out=None):
     """A stdio MCP server: JSON-RPC per line, tools only."""
     inp, out = inp or sys.stdin, out or sys.stdout
@@ -11025,25 +11050,9 @@ def mcp_loop(name, tools, call, inp=None, out=None):
             msg = json.loads(line)
         except ValueError:
             continue
-        if "id" not in msg:
+        reply = mcp_reply(msg, name, tools, call)
+        if reply is None:
             continue                        # notifications need no answer
-        m, params, res = msg.get("method"), msg.get("params") or {}, None
-        if m == "initialize":
-            res = {"protocolVersion": params.get("protocolVersion") or "2024-11-05",
-                   "capabilities": {"tools": {}},
-                   "serverInfo": {"name": name, "version": VERSION}}
-        elif m == "tools/list":
-            res = {"tools": tools}
-        elif m == "tools/call":
-            try:
-                res = {"content": call(params.get("name"), params.get("arguments") or {})}
-            except Exception as e:
-                res = {"content": [{"type": "text", "text": f"error: {e}"}], "isError": True}
-        elif m == "ping":
-            res = {}
-        reply = ({"jsonrpc": "2.0", "id": msg["id"], "result": res} if res is not None else
-                 {"jsonrpc": "2.0", "id": msg["id"],
-                  "error": {"code": -32601, "message": f"no method {m}"}})
         out.write(json.dumps(reply) + "\n")
         out.flush()
 
@@ -11175,6 +11184,259 @@ def nm_call(name, a, base=None, companion=False):
     else:
         raise ValueError(f"no tool {name}")
     return [{"type": "text", "text": text}]
+
+
+# ---------- --mcp-http: read-only MCP for a cloud assistant ----------
+# A cloud client (Claude Duet, claude.ai connectors) cannot start a stdio
+# server, so this serves MCP over HTTP on 127.0.0.1 for `tailscale funnel` to
+# publish. It is its own process: nothing is public unless the owner starts it.
+# Read tools only. Login is OAuth (PKCE) with a passphrase the owner types, and
+# the code is only ever sent back to Claude or to this machine. Two kinds of
+# caller get an answer: Claude's cloud and the owner's tailnet, and the login
+# page opens from the tailnet alone.
+
+MCP_HTTP_TOOLS = ("list_topics", "progress", "read_chat")
+MCP_REDIRECT_HOSTS = ("claude.ai", "claude.com", "localhost", "127.0.0.1")
+# ponytail: no refresh tokens, the owner logs in again each month
+MCP_TOKEN_TTL, MCP_CODE_TTL = 30 * 86400, 300
+MCP_FAILS, MCP_LOCK = 5, 900
+TAILNET_NETS = tuple(map(ipaddress.ip_network, ("100.64.0.0/10", "fd7a:115c:a1e0::/48")))
+# https://platform.claude.com/docs/en/api/ip-addresses (outbound). Shared by all
+# of Anthropic's customers, so it narrows who can knock and replaces no login.
+CLAUDE_NETS = tuple(map(ipaddress.ip_network, ("160.79.104.0/21", "153.61.208.0/20")))
+
+
+def _mcp_http_state():
+    try:
+        with open(_api_path("mcp_http.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _mcp_http_save(st):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = _api_path("mcp_http.json.tmp")
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, _api_path("mcp_http.json"))
+
+
+def _mcp_redirect_ok(uri):
+    try:
+        u = urllib.parse.urlsplit(uri)
+    except ValueError:
+        return False
+    local = u.hostname in ("localhost", "127.0.0.1")
+    return (u.hostname in MCP_REDIRECT_HOSTS and "@" not in u.netloc
+            and u.scheme in (("http", "https") if local else ("https",)))
+
+
+class McpHttp:
+    """The whole server minus the sockets: handle() -> (status, headers, body)."""
+
+    def __init__(self, url, call=None):
+        self.url = url.rstrip("/")
+        self.call = call or nm_call
+        self.codes, self.fails, self.locked = {}, 0, 0
+        self.denied = set()
+        st = _mcp_http_state()
+        if not st.get("passphrase"):
+            _mcp_http_save(dict(st, passphrase=secrets.token_urlsafe(18)))
+
+    def handle(self, method, target, headers, body, now=None):
+        now = now or time.time()
+        u = urllib.parse.urlsplit(target)
+        path = u.path.rstrip("/")
+        # tailscaled overwrites this header with the real peer. Missing, or a
+        # list from some other proxy, is refused.
+        src = headers.get("X-Forwarded-For") or ""
+        nets = TAILNET_NETS if path == "/authorize" else TAILNET_NETS + CLAUDE_NETS
+        try:
+            ip = ipaddress.ip_address(src)
+            allowed = any(ip in n for n in nets)
+        except ValueError:
+            allowed = False
+        if not allowed:
+            if src not in self.denied and len(self.denied) < 100:
+                self.denied.add(src)
+                api_audit(f"mcp-http@{src[:45]}", "DENY", path[:40], 403)
+            return self._json(403, {"error": "forbidden"})
+        if path == "/mcp":
+            return self._mcp(method, headers, body, now)
+        if method == "GET" and path in ("/.well-known/oauth-protected-resource",
+                                        "/.well-known/oauth-protected-resource/mcp"):
+            return self._json(200, {"resource": self.url + "/mcp",
+                                    "authorization_servers": [self.url]})
+        if method == "GET" and path == "/.well-known/oauth-authorization-server":
+            return self._json(200, {
+                "issuer": self.url, "authorization_endpoint": self.url + "/authorize",
+                "token_endpoint": self.url + "/token",
+                "registration_endpoint": self.url + "/register",
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"]})
+        if method == "POST" and path == "/register":
+            return self._register(body)
+        if path == "/authorize" and method in ("GET", "POST"):
+            form = u.query if method == "GET" else body.decode("utf-8", "replace")
+            return self._authorize(method, dict(urllib.parse.parse_qsl(form)), now)
+        if method == "POST" and path == "/token":
+            return self._token(dict(urllib.parse.parse_qsl(body.decode("utf-8", "replace"))), now)
+        return self._json(404, {"error": "not_found"})
+
+    @staticmethod
+    def _json(status, obj, extra=None):
+        return (status, dict({"Content-Type": "application/json", "Cache-Control": "no-store"},
+                             **(extra or {})), json.dumps(obj).encode())
+
+    def _register(self, body):
+        # Nothing is stored: a client id grants nothing, the redirect list does.
+        try:
+            uris = json.loads(body)["redirect_uris"]
+            ok = bool(uris) and all(_mcp_redirect_ok(x) for x in uris)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            ok = False
+        if not ok:
+            return self._json(400, {"error": "invalid_redirect_uri"})
+        return self._json(201, {"client_id": secrets.token_urlsafe(16), "redirect_uris": uris,
+                                "token_endpoint_auth_method": "none"})
+
+    def _authorize(self, method, q, now):
+        uri = q.get("redirect_uri", "")
+        if (q.get("response_type") != "code" or q.get("code_challenge_method") != "S256"
+                or not q.get("code_challenge") or not _mcp_redirect_ok(uri)):
+            return self._json(400, {"error": "invalid_request"})
+        note = ""
+        if method == "POST":
+            if now < self.locked:
+                return self._json(429, {"error": "too many wrong passphrases, wait 15 minutes"})
+            want = str(_mcp_http_state().get("passphrase") or "")
+            if want and hmac.compare_digest(q.get("passphrase", "").encode(), want.encode()):
+                self.fails = 0
+                self.codes = {k: v for k, v in self.codes.items() if v[2] > now}
+                code = secrets.token_urlsafe(32)
+                self.codes[code] = (q["code_challenge"], uri, now + MCP_CODE_TTL)
+                back = {"code": code}
+                if "state" in q:
+                    back["state"] = q["state"]
+                api_audit("mcp-http", "LOGIN", "/authorize", 302)
+                sep = "&" if "?" in uri else "?"
+                return 302, {"Location": uri + sep + urllib.parse.urlencode(back)}, b""
+            self.fails += 1
+            if self.fails >= MCP_FAILS:
+                self.fails, self.locked = 0, now + MCP_LOCK
+            api_audit("mcp-http", "LOGIN", "/authorize", 403)
+            note = "<p><b>Wrong passphrase.</b></p>"
+        hidden = "".join(f'<input type=hidden name="{html.escape(k)}" value="{html.escape(v)}">'
+                         for k, v in q.items() if k != "passphrase")
+        page = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+                "<title>nightmux</title><h3>Allow read access to nightmux?</h3><p>Your project list, "
+                "progress and agent conversations will be readable by <b>"
+                f"{html.escape(urllib.parse.urlsplit(uri).hostname or '')}</b>.</p>{note}"
+                f"<form method=post action=authorize>{hidden}<label>Passphrase "
+                "<input type=password name=passphrase autofocus></label> <button>Allow</button></form>")
+        return 200, {"Content-Type": "text/html; charset=utf-8", "X-Frame-Options": "DENY",
+                     "Cache-Control": "no-store"}, page.encode()
+
+    def _token(self, q, now):
+        challenge, uri, until = self.codes.pop(q.get("code", ""), ("", "", 0))
+        proof = base64.urlsafe_b64encode(
+            hashlib.sha256(q.get("code_verifier", "").encode()).digest()).rstrip(b"=")
+        if (q.get("grant_type") != "authorization_code" or now >= until
+                or q.get("redirect_uri") != uri
+                or not hmac.compare_digest(proof, challenge.encode())):
+            return self._json(400, {"error": "invalid_grant"})
+        tok = secrets.token_urlsafe(32)
+        st = _mcp_http_state()
+        live = [t for t in st.get("tokens") or [] if t["until"] > now][-9:]
+        st["tokens"] = live + [{"hash": hashlib.sha256(tok.encode()).hexdigest(),
+                                "until": int(now + MCP_TOKEN_TTL)}]
+        _mcp_http_save(st)
+        return self._json(200, {"access_token": tok, "token_type": "Bearer",
+                                "expires_in": MCP_TOKEN_TTL})
+
+    def _mcp(self, method, headers, body, now):
+        m = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{20,80})", headers.get("Authorization") or "")
+        h = hashlib.sha256(m.group(1).encode()).hexdigest() if m else ""
+        if not any(t["until"] > now and hmac.compare_digest(h, t["hash"])
+                   for t in _mcp_http_state().get("tokens") or []):
+            meta = f'{self.url}/.well-known/oauth-protected-resource'
+            return self._json(401, {"error": "invalid_token"},
+                              {"WWW-Authenticate": f'Bearer resource_metadata="{meta}"'})
+        if method != "POST":
+            return self._json(405, {"error": "method_not_allowed"}, {"Allow": "POST"})
+        wait = api_rate("mcp-http", now)
+        if wait:
+            return self._json(429, {"error": "rate_limited"}, {"Retry-After": str(wait)})
+        try:
+            msg = json.loads(body)
+            assert isinstance(msg, dict)
+        except (ValueError, AssertionError):
+            return self._json(400, {"error": "invalid_request"})
+        tools = [t for t in NM_TOOLS if t["name"] in MCP_HTTP_TOOLS]
+        reply = mcp_reply(msg, "nightmux", tools, self._call)
+        if reply is None:
+            return 202, {}, b""
+        return self._json(200, reply)
+
+    def _call(self, name, args):
+        ok = name in MCP_HTTP_TOOLS
+        api_audit("mcp-http", "MCP", f"/{str(name)[:40]}", 200 if ok else 403)
+        if not ok:
+            raise ValueError(f"no tool {name}")
+        return self.call(name, args)
+
+
+def mcp_http_server(app, port):
+    class H(http.server.BaseHTTPRequestHandler):
+        timeout = 30
+
+        def _go(self):
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = -1
+            if not 0 <= n <= 65536:
+                self.send_error(413)
+                return
+            status, headers, body = app.handle(self.command, self.path, self.headers,
+                                               self.rfile.read(n))
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_POST = do_DELETE = _go
+
+        def log_message(self, *a):      # query strings carry codes: log nothing
+            pass
+
+    return http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
+
+
+def mcp_http_cli(args):
+    """--mcp-http [--url https://host:10000] [--port 9110]"""
+    opt = dict(zip(args[::2], args[1::2]))
+    if len(args) % 2 or set(opt) - {"--url", "--port"}:
+        sys.exit("usage: nightmux --mcp-http [--url https://<public host>:10000] [--port 9110]")
+    port, url = int(opt.get("--port") or 9110), opt.get("--url")
+    if not url:
+        host = tailnet_host(load_cfg())
+        if not str(host).endswith(".ts.net"):
+            sys.exit("no tailnet name found: pass --url https://<public host>:10000")
+        url = f"https://{host}:10000"
+    srv = mcp_http_server(McpHttp(url), port)
+    print(f"read-only MCP on 127.0.0.1:{port}\n"
+          f"publish:  tailscale funnel --bg --https=10000 http://127.0.0.1:{port}\n"
+          f"close:    tailscale funnel --https=10000 off\n"
+          f"address:  {url}/mcp\n"
+          f"passphrase is in {_api_path('mcp_http.json')} (delete that file to log everyone out)",
+          flush=True)
+    srv.serve_forever()
 
 
 # ---------- !companion: one persona over every project ----------
@@ -20495,6 +20757,7 @@ USAGE = """usage: nightmux [command | option]
   --relay              run the QR claim relay
   token new|list|revoke  API tokens for a manager agent (docs/API.md)
   --mcp [--companion]  MCP server on stdio
+  --mcp-http           read-only MCP over HTTPS for a cloud assistant
   --mcp-desktop        MCP server for the desktop app
   --commands           every command, as markdown
   --agents-md          the README agent table, from the adapters
@@ -20535,6 +20798,8 @@ def cli():
         print(commands_md(), end="")
     elif "--agents-md" in sys.argv:
         print(agents_md(), end="")
+    elif sys.argv[1:2] == ["--mcp-http"]:
+        mcp_http_cli(sys.argv[2:])
     elif "--mcp-desktop" in sys.argv:
         mcp_desktop()
     elif "--mcp" in sys.argv:

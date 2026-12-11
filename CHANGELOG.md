@@ -6,6 +6,11 @@ names and the shape of `~/.nightmux.json` — those are what a major bump protec
 
 ## [Unreleased]
 
+### Added
+
+- `--mcp-http`: a read-only MCP server over HTTP, with OAuth login, for a cloud
+  assistant such as Claude Duet.
+
 ### Fixed
 - Security: text from the HTTP API or the MCP server could reach an agent's shell mode (a leading `!`, or one hidden behind a carriage return). Both now refuse `!` and `/` prompts, and control characters are removed from everything typed into a pane.
 - A Telegram rate limit of up to 40 seconds no longer drops a new message.
