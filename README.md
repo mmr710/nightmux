@@ -128,6 +128,8 @@ Every night the [drift guard](https://github.com/mmr710/nightmux/actions/workflo
 
 **Does it work on Windows?** Not natively: it needs tmux. WSL2 should work, but we have not tested it ([#2](https://github.com/mmr710/nightmux/issues/2)).
 
+**Can Claude drive nightmux itself?** Yes. `nightmux_mcp.py` is an MCP server over the daemon's HTTP API. With a token from `nightmux token new --name claude --scope read,prompt`, Claude Code can list sessions, give tasks, wait for them and read the results. Permission menus still need your tap. [Setup](docs/API.md#mcp-server-for-claude-nightmux_mcppy).
+
 **Where is the plan?** See [ROADMAP.md](ROADMAP.md).
 
 ## Security

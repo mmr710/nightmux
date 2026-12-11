@@ -49,7 +49,7 @@ jobs:
 
       - name: selfcheck every script
         run: |
-          for f in nightmux.py nightmux_state.py nightmux_stop.py nightmux_notify.py; do
+          for f in nightmux.py nightmux_state.py nightmux_stop.py nightmux_notify.py nightmux_mcp.py; do
             echo "--- $f"
             python "$f" --selfcheck
           done
@@ -114,7 +114,7 @@ jobs:
           python - <<'EOF'
           import ast, sys
           bad = []
-          for f in ("nightmux.py", "nightmux_state.py", "nightmux_stop.py", "nightmux_notify.py"):
+          for f in ("nightmux.py", "nightmux_state.py", "nightmux_stop.py", "nightmux_notify.py", "nightmux_mcp.py"):
               for node in ast.walk(ast.parse(open(f).read())):
                   if isinstance(node, ast.Import):
                       names = [a.name for a in node.names]

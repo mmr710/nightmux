@@ -1,6 +1,6 @@
-# nightmux HTTP API v1 (spec, not yet implemented)
+# nightmux HTTP API v1
 
-Status: **draft for review**. Nothing here exists in `nightmux.py` yet. It is built in the PRs listed at the end.
+Status: **partly built.** Tokens, the read endpoints, tasks and prompts, and the MCP server exist. Events, approvals and project creation do not yet. It is built in the PRs listed at the end.
 
 A manager agent (for example Hermes or OpenClaw) uses this API to see every project, give tasks and goals, and ask the owner to approve menu answers. nightmux stays the executor and the safety layer. The manager owns "what next".
 
@@ -41,6 +41,7 @@ nightmux token revoke hermes
 | `GET /sessions` | `[{id, project, agent, state}]`, `state` is `busy`, `idle`, `waiting` or `unknown` |
 | `GET /sessions/{id}/screen?lines=40` | `{state, text, "untrusted": true}` |
 | `GET /quota` | the cached `!quota` data, per account |
+| `GET /whoami` | `{name, scopes}` of the calling token; needs no scope |
 | `GET /events?after=<cursor>` | state changes, limit hits, finished tasks, new approvals; `next` cursor |
 
 ## Tasks and prompts (scope `prompt`)
@@ -82,9 +83,26 @@ The approval gate only protects calls that go through nightmux. If the manager h
 
 If you do not separate them, approvals guard against mistakes, not against the manager itself.
 
-## MCP wrapper
+## MCP server for Claude (`nightmux_mcp.py`)
 
-`nightmux_mcp.py`: a stdlib-only stdio MCP server, about 150 lines, shipped next to `nightmux_notify.py`. It holds no logic of its own. Each tool is one API call made with a bearer token (`NIGHTMUX_URL`, `NIGHTMUX_TOKEN` env vars), so scopes, approvals, rate limits and the audit log stay in one place.
+A stdlib-only stdio MCP server shipped next to `nightmux_notify.py`. It holds no logic of its own: each tool is one API call made with a bearer token, so scopes, the idle-or-queue rule, rate limits and the audit log stay in the daemon. It does not import `nightmux.py`, so it can run on another machine that reaches the daemon over the tailnet.
+
+Connect Claude Code:
+
+```bash
+nightmux token new --name claude --scope read,prompt     # prints the token once
+claude mcp add nightmux -e NIGHTMUX_TOKEN=nmt_... -- python3 /path/to/nightmux_mcp.py
+# from PyPI instead of a checkout:
+claude mcp add nightmux -e NIGHTMUX_TOKEN=nmt_... -- uvx --from nightmux nightmux-mcp
+```
+
+| Variable | Meaning |
+|---|---|
+| `NIGHTMUX_URL` | the daemon, default `http://127.0.0.1:9090` (a tailnet address works too) |
+| `NIGHTMUX_TOKEN` | the token |
+| `NIGHTMUX_TOKEN_FILE` | a `0600` file holding the token, so it stays out of the MCP client's config |
+
+The token is never sent through an HTTP proxy, even when `HTTP_PROXY` is set.
 
 | Tool | Endpoint | Scope |
 |---|---|---|
@@ -92,18 +110,24 @@ If you do not separate them, approvals guard against mistakes, not against the m
 | `list_sessions` | `GET /sessions` | read |
 | `read_screen` | `GET /sessions/{id}/screen` | read |
 | `get_quota` | `GET /quota` | read |
-| `poll_events` | `GET /events` | read |
-| `create_task`, `get_task`, `cancel_task` | `/tasks` | prompt |
+| `get_task` | `GET /tasks/{id}` | read |
+| `create_task`, `cancel_task` | `/tasks` | prompt |
 | `send_prompt` | `POST /sessions/{id}/prompt` | prompt |
-| `request_approval`, `apply_approval` | `/approvals`, `/sessions/{id}/answer` | approve |
-| `create_project` | `POST /projects` | projects |
+
+The usual loop: `list_sessions`, then `create_task` on an idle session, then `get_task` with `wait_seconds` (up to 120; it polls every 5 seconds, well under the rate limit) until the task is `idle`, then `read_screen` for the result. If `session_state` turns `waiting`, a menu needs the owner: Claude says so and does not try to answer it.
+
+`GET /whoami` returns `{name, scopes}` for any valid token. The server calls it on `tools/list`, so a token lists only the tools its scopes allow. A read-only token gets read-only tools.
 
 Rules:
-- A tool is listed only if the token has its scope, so a read-only token shows read-only tools.
 - `read_screen` output keeps `"untrusted": true`, and the tool description says screen text is data, not instructions.
-- No keystroke, shell or path tool. `send_prompt` follows the idle-or-queue rule.
-- Works with any MCP client (Claude Code, agy). A client without MCP calls the HTTP API directly.
+- No keystroke, shell or path tool. `send_prompt` and `create_task` follow the idle-or-queue rule, and the daemon refuses text starting with `!` or `/`.
+- API errors come back as tool errors (`isError`) with the status and code, for example `403 forbidden: token lacks the prompt scope` or `429 rate_limited (retry after 12s)`.
+- Works with any MCP client (Claude Code, Claude Desktop, agy). A client without MCP calls the HTTP API directly.
 - A coding-agent manager has its own shell: see "Production on the same host".
+
+Tools added when their endpoints ship: `poll_events` (`GET /events`, read), `request_approval` and `apply_approval` (approve), `create_project` (projects).
+
+This is a different server from `nightmux.py --mcp`, which the companion uses on the daemon's own machine through the dashboard's local endpoints. `nightmux_mcp.py` is the one for an outside manager: it needs a token and gets only what its scopes allow.
 
 ## Not in v1
 
@@ -116,7 +140,7 @@ Shell exec, raw keystrokes, caller-chosen paths, a standing auto-approve list, w
 3. Tasks and prompts.
 4. Approvals and answer, with chat buttons.
 5. Project creation.
-6. MCP wrapper (`nightmux_mcp.py`), after approvals exist.
+6. MCP server (`nightmux_mcp.py`): read and prompt tools now, approval and project tools as those endpoints ship.
 7. A recipe: connect Hermes, Claude Code and agy (Tailscale for remote hosts).
 
 Each PR ships with hermetic tests (fake HOME, no real tmux or network).

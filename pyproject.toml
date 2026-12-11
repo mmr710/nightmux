@@ -40,9 +40,10 @@ Issues = "https://github.com/mmr710/nightmux/issues"
 
 [project.scripts]
 nightmux = "nightmux:cli"
+nightmux-mcp = "nightmux_mcp:main"
 
 # Flat modules rather than a package: the Claude Code hooks are separate
 # processes launched by path, so they have to land on disk as runnable files
 # next to nightmux.py — which is exactly what py-modules does.
 [tool.setuptools]
-py-modules = ["nightmux", "nightmux_stop", "nightmux_notify", "nightmux_state"]
+py-modules = ["nightmux", "nightmux_stop", "nightmux_notify", "nightmux_state", "nightmux_mcp"]

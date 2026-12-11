@@ -18150,8 +18150,11 @@ def api_v1(method, raw, auth, cfg, status_rows, body=None, act=None):
         return out
     name, scopes = who
     wait = api_rate(name)
+    sub = path[len("/api/v1"):].rstrip("/")
     out = (_api_err(429, "rate_limited", f"over {API_RATE} requests a minute", {"Retry-After": str(wait)})
-           if wait else _api_route(method, path[len("/api/v1"):].rstrip("/"), qs, scopes, cfg, status_rows, body, act))
+           if wait else (200, {"name": name, "scopes": sorted(scopes)}, {})
+           if method == "GET" and sub == "/whoami"     # any scope: the MCP wrapper lists tools by it
+           else _api_route(method, sub, qs, scopes, cfg, status_rows, body, act))
     api_audit(name, method, path, out[0])
     return out
 

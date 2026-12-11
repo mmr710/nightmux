@@ -6,6 +6,10 @@ names and the shape of `~/.nightmux.json` — those are what a major bump protec
 
 ## [Unreleased]
 
+### Added
+- `nightmux_mcp.py` (`nightmux-mcp` when installed from PyPI): an MCP server that lets Claude Code or any MCP client run the development flow through the HTTP API: list projects and sessions, read a screen, give a task, wait for it and cancel it, send a follow-up prompt, check quota. It uses an API token, so it lists only the tools the token's scopes allow and every call goes through the daemon's checks, rate limit and audit log. Setup is in [docs/API.md](docs/API.md#mcp-server-for-claude-nightmux_mcppy).
+- `GET /api/v1/whoami` returns the calling token's name and scopes.
+
 ### Fixed
 - Security: text from the HTTP API or the MCP server could reach an agent's shell mode (a leading `!`, or one hidden behind a carriage return). Both now refuse `!` and `/` prompts, and control characters are removed from everything typed into a pane.
 - A Telegram rate limit of up to 40 seconds no longer drops a new message.
